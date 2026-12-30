@@ -27,6 +27,65 @@ def parse_amount(amount_str):
         return None
 
 
+# These currencies are compared separately so that a reference amount in USD
+# and a generated amount left in another currency still receive no credit.
+_OTHER_CURRENCY_CODES = (
+    "AUD|BRL|CAD|CHF|CNY|CZK|DKK|HKD|HUF|IDR|ILS|INR|ISK|JPY|KRW|MXN|MYR|"
+    "NOK|NZD|PHP|PLN|RUB|SAR|SEK|SGD|THB|TRY|TWD|ZAR"
+)
+_CURRENCY_SYMBOLS = "¥₹₩₽₺฿₫₪₱₴₦"
+_NUMBER = r"(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?"
+_PREFIX_CURRENCY = re.compile(
+    rf"^(?P<sign1>-)?\s*(?P<unit>[{_CURRENCY_SYMBOLS}]|(?:{_OTHER_CURRENCY_CODES})\b)"
+    rf"\s*(?P<sign2>-)?(?P<number>{_NUMBER})$"
+)
+_SUFFIX_CURRENCY = re.compile(
+    rf"^(?P<sign1>-)?(?P<number>{_NUMBER})\s*"
+    rf"(?P<unit>[{_CURRENCY_SYMBOLS}]|(?:{_OTHER_CURRENCY_CODES}))$"
+)
+
+
+def parse_other_currency(amount_str):
+    if not amount_str:
+        return None
+    amount_str = amount_str.strip()
+    match = _PREFIX_CURRENCY.match(amount_str) or _SUFFIX_CURRENCY.match(amount_str)
+    if not match:
+        return None
+    groups = match.groupdict()
+    if groups.get("sign1") and groups.get("sign2"):
+        return None
+    value = Decimal(groups["number"].replace(",", ""))
+    if groups.get("sign1") or groups.get("sign2"):
+        value = -value
+    return groups["unit"], value
+
+
+def get_other_currency_amount(txn):
+    for p in txn["postings"]:
+        other = p.get("other_currency")
+        if other is not None and other[1] > 0:
+            return other
+    return None
+
+
+def amount_similarity(ref_txn, gen_txn):
+    ref_amt = get_txn_amount(ref_txn)
+    gen_amt = get_txn_amount(gen_txn)
+    if ref_amt == 0 and gen_amt == 0:
+        ref_other = get_other_currency_amount(ref_txn)
+        gen_other = get_other_currency_amount(gen_txn)
+        if ref_other is not None or gen_other is not None:
+            if ref_other is None or gen_other is None or ref_other[0] != gen_other[0]:
+                return 0.0
+            ref_amt, gen_amt = ref_other[1], gen_other[1]
+    if ref_amt == gen_amt:
+        return 1.0
+    if ref_amt == 0 or gen_amt == 0:
+        return 0.0
+    return float(min(ref_amt, gen_amt) / max(ref_amt, gen_amt))
+
+
 def parse_ledger(text):
     # Parse ledger format into list of transactions
     transactions = []
@@ -95,6 +154,10 @@ def parse_ledger(text):
                 'amount': parse_amount(amount_str) if amount_str else None,
                 'comments': []
             }
+            if current_posting['amount'] is None and amount_str:
+                other_currency = parse_other_currency(amount_str)
+                if other_currency is not None:
+                    current_posting['other_currency'] = other_currency
     
     if current_txn:
         if current_posting:
@@ -158,14 +221,7 @@ def compute_txn_similarity(ref_txn, gen_txn):
     payee_sim = compute_payee_similarity(ref_txn['payee'], gen_txn['payee'])
     
     # Amount similarity
-    ref_amt = get_txn_amount(ref_txn)
-    gen_amt = get_txn_amount(gen_txn)
-    if ref_amt == gen_amt:
-        amt_sim = 1.0
-    elif ref_amt == 0 or gen_amt == 0:
-        amt_sim = 0.0
-    else:
-        amt_sim = float(min(ref_amt, gen_amt) / max(ref_amt, gen_amt))
+    amt_sim = amount_similarity(ref_txn, gen_txn)
     
     # Account similarity (best match between postings, using normalized accounts)
     ref_accounts = [normalize_account(p['account']) for p in ref_txn['postings']]
@@ -242,14 +298,7 @@ def compute_scores(ref_txns, gen_txns):
             posting_scores.append(0.0)
         
         # Amount accuracy
-        ref_amt = get_txn_amount(ref_txn)
-        gen_amt = get_txn_amount(gen_txn)
-        if ref_amt == gen_amt:
-            amount_scores.append(1.0)
-        elif ref_amt == 0 or gen_amt == 0:
-            amount_scores.append(0.0)
-        else:
-            amount_scores.append(float(min(ref_amt, gen_amt) / max(ref_amt, gen_amt)))
+        amount_scores.append(amount_similarity(ref_txn, gen_txn))
         
         # Comment preservation
         ref_comments = get_all_comments(ref_txn)
