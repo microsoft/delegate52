@@ -49,12 +49,11 @@ def _estimate_cost(model, usage):
     if ptd and isinstance(ptd, dict):
         cached = ptd.get("cached_tokens", 0) or 0
 
-    # Match model to pricing table (prefix match)
+    # Match the most specific prefix, independent of pricing table order.
     inp_cost = out_cost = 0
-    for prefix, (ic, oc) in _PRICING.items():
-        if model.startswith(prefix):
-            inp_cost, out_cost = ic, oc
-            break
+    matches = [prefix for prefix in _PRICING if model.startswith(prefix)]
+    if matches:
+        inp_cost, out_cost = _PRICING[max(matches, key=len)]
     if inp_cost == 0:
         return 0.0
 
